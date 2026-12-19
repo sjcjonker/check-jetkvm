@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Read-only Nagios checks for JetKVM and JetKVM Mini (Python 3.9+)."""
+import argparse
+import base64
+import json
+import math
+import re
+import signal
+import ssl
+import sys
+import time
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+
+VERSION = "0.1.2"
+OK, WARNING, CRITICAL, UNKNOWN = range(4)
+STATES = ("OK", "WARNING", "CRITICAL", "UNKNOWN")
+LIMIT = 1024 * 1024
+
+
+class CheckError(Exception):
+    pass
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise CheckError("invalid arguments (use --help)")
+
+
+def args_parser():
+    p = Parser(description=__doc__)
+    p.add_argument("-H", "--host", required=True, help="Base URL, e.g. https://jetkvm.example.org")
+    p.add_argument("-m", "--mode", choices=("health", "cloud", "metrics"), default="health")
+    p.add_argument("--expect-cloud", choices=("any", "disconnected", "connected", "online"),
+                   default="any", help="Cloud registration policy; online also requires a live connection")
+    p.add_argument("--token-file", type=Path, help="API token for cloud RPC (requires Admin role)")
+    p.add_argument("--password-file", type=Path, help="Local password for metrics Basic Auth")
+    p.add_argument("--ca-file", help="Private CA certificate")
+    p.add_argument("--allow-legacy-ca", action="store_true",
+                   help="Relax X509_STRICT only; retain trust and hostname verification")
+    p.add_argument("--allow-http", action="store_true", help="Allow uncredentialed HTTP only")
+    p.add_argument("-t", "--timeout", type=int, default=10)
+    p.add_argument("-v", "--verbose", action="store_true", help="Show the endpoint used")
+    p.add_argument("-V", "--version", action="version", version=VERSION)
+    return p
+
+
+def validate(args):
+    url = urlsplit(args.host)
+    if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
+            or url.password is not None or url.path not in ("", "/") or url.query or url.fragment):
+        raise CheckError("host must be an HTTP(S) base URL without credentials, path or query")
+    try:
+        if url.port is not None and not 1 <= url.port <= 65535:
+            raise ValueError()
+    except ValueError:
+        raise CheckError("invalid URL port")
+    if args.timeout <= 0 or args.timeout > 300:
+        raise CheckError("timeout must be between 1 and 300 seconds")
+    if url.scheme == "http" and (not args.allow_http or args.token_file or args.password_file):
+        raise CheckError("HTTP needs --allow-http and cannot carry credentials")
+    if args.token_file and args.mode != "cloud":
+        raise CheckError("--token-file is only supported in cloud mode")
+    if args.password_file and args.mode != "metrics":
+        raise CheckError("--password-file is only supported in metrics mode")
+    if args.expect_cloud != "any" and args.mode != "cloud":
+        raise CheckError("--expect-cloud requires cloud mode")
+    return args.host.rstrip("/")
+
+
+def read_secret(path):
+    try:
+        value = path.read_text(encoding="utf-8").rstrip("\r\n")
+    except (OSError, UnicodeError):
+        raise CheckError("could not read credential file")
+    if not value or "\r" in value or "\n" in value:
+        raise CheckError("credential file must contain one non-empty line")
+    return value
+
+
+def tls_context(allow_legacy_ca=False, ca_file=None):
+    context = ssl.create_default_context(cafile=ca_file)
+    if allow_legacy_ca:
+        context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    return context
+
+
+def request(base, path, args, data=None, headers=None):
+    ctx = tls_context(args.allow_legacy_ca, args.ca_file)
+    opener = build_opener(ProxyHandler({}), NoRedirect(), HTTPSHandler(context=ctx))
+    req = Request(base + path, data=data, headers=headers or {})
+    try:
+        with opener.open(req, timeout=args.timeout) as response:
+            if response.status != 200:
+                raise CheckError("unexpected HTTP status {}".format(response.status))
+            body = response.read(LIMIT + 1)
+    except HTTPError as exc:
+        raise CheckError("HTTP {} from {}".format(exc.code, path))
+    except URLError as exc:
+        reason = exc.reason
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            detail = getattr(reason, "verify_message", "certificate verification failed")
+            code = getattr(reason, "verify_code", None)
+            message = "TLS certificate verification failed at {}: {} (code {})".format(
+                path, " ".join(str(detail).split())[:160], code)
+            if code == 89 and not args.allow_legacy_ca:
+                message += "; for a trusted legacy CA, try --allow-legacy-ca"
+            raise CheckError(message) from None
+        if isinstance(reason, ssl.SSLError):
+            raise CheckError("TLS handshake failed at {}".format(path)) from None
+        raise CheckError("connection failure at {}".format(path)) from None
+    except OSError:
+        raise CheckError("connection or TLS failure at {}".format(path)) from None
+    if len(body) > LIMIT:
+        raise CheckError("response exceeds size limit")
+    try:
+        return body.decode("utf-8")
+    except UnicodeError:
+        raise CheckError("response is not UTF-8")
+
+
+def json_object(body):
+    try:
+        obj = json.loads(body)
+    except (ValueError, RecursionError):
+        raise CheckError("invalid JSON response")
+    if not isinstance(obj, dict):
+        raise CheckError("expected a JSON object")
+    return obj
+
+
+def boolean(obj, key):
+    value = obj.get(key)
+    if type(value) is not bool:
+        raise CheckError("missing or invalid {} field".format(key))
+    return value
+
+
+def health(body):
+    obj = json_object(body)
+    setup = boolean(obj, "isSetup")
+    pending = boolean(obj, "factoryResetPending") if "factoryResetPending" in obj else False
+    sku = obj.get("sku", "unknown")
+    if not isinstance(sku, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", sku):
+        raise CheckError("invalid device SKU")
+    if pending:
+        return CRITICAL, "{} factory reset pending".format(sku), []
+    if not setup:
+        return CRITICAL, "{} not configured".format(sku), []
+    return OK, "{} configured".format(sku), []
+
+
+def cloud(body, expectation, rpc=False):
+    obj = json_object(body)
+    if rpc:
+        if obj.get("jsonrpc") != "2.0" or type(obj.get("id")) is not int or obj["id"] != 1 or "error" in obj:
+            raise CheckError("JSON-RPC cloud request failed")
+        obj = obj.get("result")
+        if not isinstance(obj, dict):
+            raise CheckError("invalid JSON-RPC result")
+    connected = boolean(obj, "connected")
+    online = boolean(obj, "online") if "online" in obj else None
+    if online is True and not connected:
+        raise CheckError("inconsistent cloud state")
+    message = "cloud registered={}, online={}".format(
+        str(connected).lower(), "unknown" if online is None else str(online).lower())
+    perf = ["cloud_registered={}".format(int(connected))]
+    if online is not None:
+        perf.append("cloud_online={}".format(int(online)))
+    if expectation == "disconnected" and connected:
+        return CRITICAL, message + " (expected unregistered)", perf
+    if expectation in ("connected", "online") and not connected:
+        return CRITICAL, message + " (expected registered)", perf
+    if expectation == "online":
+        if online is None:
+            return UNKNOWN, message + " (online state not exposed)", perf
+        if not online:
+            return CRITICAL, message + " (expected online)", perf
+    return OK, message, perf
+
+
+METRICS = {
+    "process_start_time_seconds": "process_uptime",
+    "process_resident_memory_bytes": "rss_bytes",
+    "go_memstats_alloc_bytes": "heap_bytes",
+    "go_goroutines": "goroutines",
+    "jetkvm_timesync_status": "timesync",
+    "jetkvm_config_last_reload_successful": "config_success",
+    "jetkvm_dc_power_watts": "dc_watts",
+    "jetkvm_dc_current_amperes": "dc_amps",
+    "jetkvm_dc_voltage_volts": "dc_volts",
+    "jetkvm_dc_power_state": "dc_state",
+}
+
+
+def metrics(body):
+    values = {}
+    version = None
+    for line in body.splitlines():
+        if line.startswith("jetkvm_build_info{"):
+            match = re.search(r'(?:\{|,)version="([A-Za-z0-9._+-]{1,80})"(?:,|\})', line)
+            if match:
+                version = match.group(1)
+        fields = line.split()
+        if not fields or fields[0] not in METRICS:
+            continue
+        name = fields[0]
+        if len(fields) not in (2, 3) or name in values:
+            raise CheckError("invalid or duplicate metric {}".format(name))
+        try:
+            value = float(fields[1])
+        except ValueError:
+            raise CheckError("invalid metric {}".format(name))
+        if not math.isfinite(value) or value < 0:
+            raise CheckError("invalid metric {}".format(name))
+        if METRICS[name] in ("timesync", "config_success", "dc_state") and value not in (0, 1):
+            raise CheckError("invalid boolean metric {}".format(name))
+        values[name] = value
+    if not values:
+        raise CheckError("no supported JetKVM metrics found")
+    status = OK
+    messages = ["firmware {}".format(version)] if version else ["metrics available"]
+    perf = []
+    for name, value in values.items():
+        label = METRICS[name]
+        if label == "process_uptime":
+            value = time.time() - value
+            if value < -5:
+                raise CheckError("process start timestamp is in the future")
+            value = max(0, value)
+        if label == "config_success" and not value:
+            status = CRITICAL
+            messages.append("configuration load failed")
+        elif label == "timesync" and not value:
+            status = max(status, WARNING)
+            messages.append("time sync unsuccessful")
+        unit = "B" if label in ("rss_bytes", "heap_bytes") else "s" if label == "process_uptime" else ""
+        perf.append("{}={:.12g}{}".format(label, value, unit))
+    return status, ", ".join(messages), perf
+
+
+def run(args):
+    base = validate(args)
+    start = time.monotonic()
+    headers = {"Accept": "application/json"}
+    data = None
+    if args.mode == "health":
+        path = "/device/status"
+    elif args.mode == "cloud":
+        path = "/cloud/state"
+        if args.token_file:
+            path = "/api/rpc"
+            headers["Authorization"] = "Bearer " + read_secret(args.token_file)
+            headers["Content-Type"] = "application/json"
+            data = b'{"jsonrpc":"2.0","id":1,"method":"getCloudState"}'
+    else:
+        path = "/metrics"
+        headers["Accept"] = "text/plain"
+        if args.password_file:
+            credentials = ("nagios:" + read_secret(args.password_file)).encode("utf-8")
+            headers["Authorization"] = "Basic " + base64.b64encode(credentials).decode("ascii")
+    body = request(base, path, args, data, headers)
+    if args.mode == "health":
+        status, message, perf = health(body)
+    elif args.mode == "cloud":
+        status, message, perf = cloud(body, args.expect_cloud, bool(args.token_file))
+    else:
+        status, message, perf = metrics(body)
+    if args.verbose:
+        message += " (endpoint {})".format(path)
+    perf.append("response_time={:.3f}s".format(time.monotonic() - start))
+    return status, message, perf
+
+
+def timed_out(signum, frame):
+    raise CheckError("check timed out")
+
+
+def main(argv=None):
+    try:
+        args = args_parser().parse_args(argv)
+        if not 1 <= args.timeout <= 300:
+            raise CheckError("timeout must be between 1 and 300 seconds")
+        signal.signal(signal.SIGALRM, timed_out)
+        signal.alarm(args.timeout)
+        status, message, perf = run(args)
+    except (CheckError, OSError, ValueError):
+        exc = sys.exc_info()[1]
+        status, message, perf = UNKNOWN, str(exc) if isinstance(exc, CheckError) else "invalid configuration or I/O error", []
+    finally:
+        signal.alarm(0)
+    print("JetKVM {} - {}{}".format(STATES[status], message, " | " + " ".join(perf) if perf else ""))
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())
